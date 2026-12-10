@@ -288,13 +288,13 @@ setImmediate(() => {
     console.log("Tooltip:\n" + widget.title);
 
     const dShort = new Date(shortResetIso);
-    const expectedClock = (dShort.getHours() % 12 || 12) + ":" + String(dShort.getMinutes()).padStart(2, "0") + (dShort.getHours() >= 12 ? "pm" : "am");
+    const expectedClock = (dShort.getHours() % 12 || 12) + ":" + String(dShort.getMinutes()).padStart(2, "0") + (dShort.getHours() >= 12 ? "p" : "a");
 
-    const timeStack = widget.children[0].children[4];
+    const timeStack = widget.children[0].children[3];
     assert.equal(timeStack.className, "gtu-time-stack", "5h time + countdown should be stacked vertically");
-    assert.equal(timeStack.children[0].textContent, expectedClock, "Top of 5h stack should show reset clock time");
+    assert.equal(timeStack.children[0].textContent, expectedClock, "Top of 5h stack should show compact reset clock time");
     assert.equal(timeStack.children[1].textContent, "1h45m", "Bottom of 5h stack should show countdown");
-    assert.equal(lines[1], "\u2022Wk11%\u00b74d12h", "Weekly line should show 11% and 4d12h");
+    assert.equal(lines[1], "\u2022Wk11%4d12h", "Weekly line should show 11% and 4d12h");
 
     // Verify severity classes (100% => gtu-crit, 11% => normal)
     const pct5h = widget.children[0].children[2];

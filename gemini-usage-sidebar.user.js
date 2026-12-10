@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.2.0
+// @version      1.2.1
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -329,7 +329,7 @@
     const d = new Date(resetsAt);
     let h = d.getHours();
     const m = String(d.getMinutes()).padStart(2, "0");
-    const suffix = h >= 12 ? "pm" : "am";
+    const suffix = h >= 12 ? "p" : "a";
     h = h % 12 || 12;
     return h + ":" + m + suffix;
   }
@@ -610,14 +610,14 @@
         align-items: flex-start;
         flex: 0 0 auto;
         margin-left: auto;
-        margin-right: 4px;
-        padding: 2px 4px;
-        border-radius: 6px;
+        margin-right: 2px;
+        padding: 1px 2px;
+        border-radius: 5px;
         font-family: "Google Sans", "Google Sans Text", Roboto, system-ui, -apple-system, sans-serif;
-        font-size: 9px;
-        line-height: 1.18;
-        letter-spacing: -0.01em;
-        gap: 1.5px;
+        font-size: 8.5px;
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+        gap: 1px;
         font-variant-numeric: tabular-nums;
         color: #5f6368;
         cursor: pointer;
@@ -649,20 +649,21 @@
       #${WIDGET_ID} .gtu-line {
         display: flex;
         align-items: flex-start;
-        gap: 2.5px;
+        gap: 2px;
       }
       #${WIDGET_ID} .gtu-time-stack {
         display: inline-flex;
         flex-direction: column;
         align-items: flex-start;
-        line-height: 1.12;
+        line-height: 1.1;
       }
       #${WIDGET_ID} .gtu-cd {
-        font-size: 8.5px;
+        font-size: 8px;
         opacity: 0.78;
       }
       #${WIDGET_ID} .gtu-bullet {
         opacity: 0.65;
+        margin-right: -1px;
       }
       #${WIDGET_ID} .gtu-lbl {
         opacity: 0.85;
@@ -841,10 +842,6 @@
     pct.className = "gtu-pct";
     pct.textContent = "--";
 
-    const sep = document.createElement("span");
-    sep.className = "gtu-sep";
-    sep.textContent = "\u00b7";
-
     if (stackedTime) {
       const timeStack = document.createElement("span");
       timeStack.className = "gtu-time-stack";
@@ -858,16 +855,16 @@
       cd.textContent = "";
 
       timeStack.append(rst, cd);
-      line.append(bullet, lbl, pct, sep, timeStack);
-      return { line, pct, sep, timeStack, rst, cd };
+      line.append(bullet, lbl, pct, timeStack);
+      return { line, pct, timeStack, rst, cd };
     }
 
     const rst = document.createElement("span");
     rst.className = "gtu-rst";
     rst.textContent = "--";
 
-    line.append(bullet, lbl, pct, sep, rst);
-    return { line, pct, sep, timeStack: null, rst, cd: null };
+    line.append(bullet, lbl, pct, rst);
+    return { line, pct, timeStack: null, rst, cd: null };
   }
 
   function ensureWidgetElement() {
@@ -912,7 +909,6 @@
     if (!win) {
       row.pct.textContent = "--";
       row.pct.className = "gtu-pct";
-      row.sep.style.display = "none";
       if (row.timeStack) row.timeStack.style.display = "none";
       else row.rst.style.display = "none";
       return;
@@ -928,21 +924,17 @@
     if (row.timeStack) {
       const clk = formatShortClock(win.resetsAt);
       if (clk || cd) {
-        row.sep.style.display = "";
         row.timeStack.style.display = "";
         row.rst.textContent = clk || cd;
         row.cd.textContent = clk && cd ? cd : "";
         row.cd.style.display = clk && cd ? "" : "none";
       } else {
-        row.sep.style.display = "none";
         row.timeStack.style.display = "none";
       }
     } else if (cd) {
-      row.sep.style.display = "";
       row.rst.style.display = "";
       row.rst.textContent = cd;
     } else {
-      row.sep.style.display = "none";
       row.rst.style.display = "none";
     }
   }
