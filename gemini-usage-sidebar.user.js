@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.2.1
+// @version      1.2.2
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -610,14 +610,14 @@
         align-items: flex-start;
         flex: 0 0 auto;
         margin-left: auto;
-        margin-right: 2px;
+        margin-right: -4px;
         padding: 1px 2px;
         border-radius: 5px;
         font-family: "Google Sans", "Google Sans Text", Roboto, system-ui, -apple-system, sans-serif;
-        font-size: 8.5px;
-        line-height: 1.15;
-        letter-spacing: -0.02em;
-        gap: 1px;
+        font-size: 9.5px;
+        line-height: 1.18;
+        letter-spacing: -0.01em;
+        gap: 1.5px;
         font-variant-numeric: tabular-nums;
         color: #5f6368;
         cursor: pointer;
@@ -649,16 +649,16 @@
       #${WIDGET_ID} .gtu-line {
         display: flex;
         align-items: flex-start;
-        gap: 2px;
+        gap: 2.5px;
       }
       #${WIDGET_ID} .gtu-time-stack {
         display: inline-flex;
         flex-direction: column;
         align-items: flex-start;
-        line-height: 1.1;
+        line-height: 1.12;
       }
       #${WIDGET_ID} .gtu-cd {
-        font-size: 8px;
+        font-size: 8.5px;
         opacity: 0.78;
       }
       #${WIDGET_ID} .gtu-bullet {
@@ -1037,6 +1037,11 @@
 
       if (el.parentElement !== footerRow || el.nextElementSibling !== cogSlot) {
         footerRow.insertBefore(el, cogSlot);
+      }
+      // Trim excess flex gap so the widget sits snugly between the name and settings cog
+      const rowGap = parseFloat(getComputedStyle(footerRow).columnGap || getComputedStyle(footerRow).gap);
+      if (Number.isFinite(rowGap) && rowGap > 4) {
+        footerRow.style.columnGap = "4px";
       }
       mountMode = "inline";
 
