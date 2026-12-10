@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.1.0
+// @version      1.2.0
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -324,6 +324,16 @@
     return remHours > 0 ? days + "d" + remHours + "h" : days + "d";
   }
 
+  function formatShortClock(resetsAt) {
+    if (!resetsAt) return "";
+    const d = new Date(resetsAt);
+    let h = d.getHours();
+    const m = String(d.getMinutes()).padStart(2, "0");
+    const suffix = h >= 12 ? "pm" : "am";
+    h = h % 12 || 12;
+    return h + ":" + m + suffix;
+  }
+
   function formatClock(resetsAt, now) {
     if (!resetsAt) return "";
     const d = new Date(resetsAt);
@@ -604,9 +614,10 @@
         padding: 2px 4px;
         border-radius: 6px;
         font-family: "Google Sans", "Google Sans Text", Roboto, system-ui, -apple-system, sans-serif;
-        font-size: 9.5px;
-        line-height: 1.25;
+        font-size: 9px;
+        line-height: 1.18;
         letter-spacing: -0.01em;
+        gap: 1.5px;
         font-variant-numeric: tabular-nums;
         color: #5f6368;
         cursor: pointer;
@@ -637,8 +648,18 @@
       }
       #${WIDGET_ID} .gtu-line {
         display: flex;
-        align-items: baseline;
+        align-items: flex-start;
         gap: 2.5px;
+      }
+      #${WIDGET_ID} .gtu-time-stack {
+        display: inline-flex;
+        flex-direction: column;
+        align-items: flex-start;
+        line-height: 1.12;
+      }
+      #${WIDGET_ID} .gtu-cd {
+        font-size: 8.5px;
+        opacity: 0.78;
       }
       #${WIDGET_ID} .gtu-bullet {
         opacity: 0.65;
@@ -804,7 +825,7 @@
     return null;
   }
 
-  function createRowElements(labelText) {
+  function createRowElements(labelText, stackedTime) {
     const line = document.createElement("div");
     line.className = "gtu-line";
 
@@ -824,12 +845,29 @@
     sep.className = "gtu-sep";
     sep.textContent = "\u00b7";
 
+    if (stackedTime) {
+      const timeStack = document.createElement("span");
+      timeStack.className = "gtu-time-stack";
+
+      const rst = document.createElement("span");
+      rst.className = "gtu-rst";
+      rst.textContent = "--";
+
+      const cd = document.createElement("span");
+      cd.className = "gtu-cd";
+      cd.textContent = "";
+
+      timeStack.append(rst, cd);
+      line.append(bullet, lbl, pct, sep, timeStack);
+      return { line, pct, sep, timeStack, rst, cd };
+    }
+
     const rst = document.createElement("span");
     rst.className = "gtu-rst";
     rst.textContent = "--";
 
     line.append(bullet, lbl, pct, sep, rst);
-    return { line, pct, sep, rst };
+    return { line, pct, sep, timeStack: null, rst, cd: null };
   }
 
   function ensureWidgetElement() {
@@ -842,8 +880,8 @@
     el.setAttribute("tabindex", "0");
     el.setAttribute("aria-label", "Gemini usage limits");
 
-    row5h = createRowElements("5h");
-    rowWk = createRowElements("Wk");
+    row5h = createRowElements("5h", true);
+    rowWk = createRowElements("Wk", false);
     el.append(row5h.line, rowWk.line);
 
     const handleActivate = (ev) => {
@@ -875,7 +913,8 @@
       row.pct.textContent = "--";
       row.pct.className = "gtu-pct";
       row.sep.style.display = "none";
-      row.rst.style.display = "none";
+      if (row.timeStack) row.timeStack.style.display = "none";
+      else row.rst.style.display = "none";
       return;
     }
 
@@ -886,7 +925,19 @@
     row.pct.className = sev ? "gtu-pct " + sev : "gtu-pct";
 
     const cd = formatCountdown(win.resetsAt, now);
-    if (cd) {
+    if (row.timeStack) {
+      const clk = formatShortClock(win.resetsAt);
+      if (clk || cd) {
+        row.sep.style.display = "";
+        row.timeStack.style.display = "";
+        row.rst.textContent = clk || cd;
+        row.cd.textContent = clk && cd ? cd : "";
+        row.cd.style.display = clk && cd ? "" : "none";
+      } else {
+        row.sep.style.display = "none";
+        row.timeStack.style.display = "none";
+      }
+    } else if (cd) {
       row.sep.style.display = "";
       row.rst.style.display = "";
       row.rst.textContent = cd;
