@@ -119,7 +119,7 @@ function matchesSimple(el, sel) {
   });
 }
 
-// Build Gemini-like sidebar DOM
+// Build Gemini-like sidebar DOM (matching live <GEM-ICON-BUTTON><BUTTON aria-label="Settings">)
 const html = new FakeElement("html");
 const head = new FakeElement("head");
 const body = new FakeElement("body");
@@ -137,42 +137,71 @@ const profile = new FakeElement("div");
 profile.textContent = "Jeremy Krentz Pro";
 profile._rect = { left: 12, right: 140, top: 848, bottom: 888, width: 128, height: 40 };
 
-const cogBtn = new FakeElement("button");
-cogBtn.setAttribute("aria-label", "Settings and help");
-cogBtn._rect = { left: 224, right: 260, top: 850, bottom: 886, width: 36, height: 36 };
-const cogIcon = new FakeElement("mat-icon");
-cogIcon.setAttribute("fonticon", "settings");
-cogBtn.append(cogIcon);
+const gemIconBtn = new FakeElement("gem-icon-button");
+gemIconBtn._computed.display = "flex";
+gemIconBtn._rect = { left: 224, right: 260, top: 850, bottom: 886, width: 36, height: 36 };
 
-footerRow.append(profile, cogBtn);
+const cogBtn = new FakeElement("button");
+cogBtn.setAttribute("aria-label", "Settings");
+cogBtn._rect = { left: 224, right: 260, top: 850, bottom: 886, width: 36, height: 36 };
+gemIconBtn.append(cogBtn);
+
+footerRow.append(profile, gemIconBtn);
 sidenav.append(footerRow);
 body.append(sidenav);
 
-// Mock batchexecute qpEbW response matching screenshot: 77% in 2h22m, 10% in 4d6h
+// Mock real Gemini GraphQL executeQuery response (including duplicate if_extra_usage_enabled pools)
 const NOW = Date.now();
-const shortResetSec = Math.floor((NOW + (2 * 60 + 22) * 60 * 1000) / 1000);
-const weeklyResetSec = Math.floor((NOW + (4 * 24 + 6) * 60 * 60 * 1000) / 1000);
+const shortResetIso = new Date(NOW + (1 * 60 + 45) * 60 * 1000).toISOString();
+const weeklyResetIso = new Date(NOW + (4 * 24 + 12) * 60 * 60 * 1000).toISOString();
 
-const innerPayload = JSON.stringify([
-  [
-    [[1, 2, null], 1, 77, [shortResetSec, 0], null, null],
-    [[1, 2, null], 2, 10, [weeklyResetSec, 0], null, null]
-  ]
+const gqlResponse = JSON.stringify([
+  {
+    data: {
+      viewer: {
+        if_can_see_usage_limits: {
+          rpcs: {
+            getUsageInfo: {
+              subscriptionTier: "TIER1",
+              pools: [
+                {
+                  poolType: "GXU_FIVE_HOURLY",
+                  percentageUsed: 1.0,
+                  remainingCredits: "0",
+                  gxu: { windowRefreshesAt: shortResetIso }
+                },
+                {
+                  poolType: "GXU_WEEKLY",
+                  percentageUsed: 0.10734324,
+                  remainingCredits: "43190",
+                  gxu: { windowRefreshesAt: weeklyResetIso }
+                }
+              ]
+            }
+          },
+          if_extra_usage_enabled: {
+            rpcs: {
+              getUsageInfo: {
+                pools: [
+                  { poolType: "GXU_FIVE_HOURLY", remainingCredits: "0" },
+                  { poolType: "GXU_WEEKLY", remainingCredits: "43190" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    path: []
+  }
 ]);
-const batchResponse = [
-  ")]}'",
-  "",
-  "123",
-  JSON.stringify([["wrb.fr", "qpEbW", innerPayload, null, null, null, "generic"]]),
-  "25",
-  '[["e",4,null,null,150]]'
-].join("\n");
 
 let fetchCount = 0;
 const storage = new Map();
 
 const sandbox = {
   console,
+  URL,
   URLSearchParams,
   setTimeout: (fn) => { sandbox._timers.push(fn); return sandbox._timers.length; },
   clearTimeout: () => {},
@@ -204,12 +233,10 @@ const sandbox = {
     visibilityState: "visible",
     createElement: (tag) => {
       const el = new FakeElement(tag);
-      // Give the widget a realistic measured width when mounted
       el._rect = { left: 144, right: 220, top: 856, bottom: 880, width: 76, height: 24 };
       return el;
     },
     getElementById: (id) => {
-      const all = [head, body, ...html.querySelectorAll("*")];
       const walk = (n) => {
         if (n.id === id) return n;
         for (const c of n.children) { const r = walk(c); if (r) return r; }
@@ -227,14 +254,13 @@ const sandbox = {
   XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
   fetch: async (url, opts) => {
     fetchCount++;
-    assert.ok(url.includes("/_/BardChatUi/data/batchexecute"), "Should call batchexecute");
-    assert.ok(url.includes("rpcids=qpEbW"), "Should call qpEbW");
-    assert.equal(opts.method, "POST");
+    assert.ok(url.includes("/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"), "Should call GraphQL executeQuery");
+    assert.equal(opts.method, "GET");
     return {
       ok: true,
       status: 200,
       clone() { return this; },
-      async text() { return batchResponse; }
+      async text() { return gqlResponse; }
     };
   }
 };
@@ -244,36 +270,34 @@ sandbox.window.innerWidth = 1400;
 sandbox.window.innerHeight = 900;
 sandbox.window.addEventListener = () => {};
 sandbox.window.matchMedia = () => ({ matches: false });
-sandbox.window.WIZ_global_data = { SNlM0e: "fake_xsrf_token", cfb2h: "boq_test", FdrFJe: "12345" };
 
 vm.runInNewContext(src, sandbox, { filename: "gemini-usage-sidebar.user.js" });
 
-// Allow async fetch promise to settle
 setImmediate(() => {
   setImmediate(() => {
-    assert.equal(fetchCount, 1, "Should have performed initial quota fetch");
+    assert.equal(fetchCount, 1, "Should have performed initial GraphQL usage fetch");
 
-    // Verify widget was mounted right before the settings cog inside footerRow
-    assert.equal(footerRow.children.length, 3, "footerRow should have [profile, widget, cogBtn]");
+    // Verify widget was mounted right before <gem-icon-button> inside footerRow
+    assert.equal(footerRow.children.length, 3, "footerRow should have [profile, widget, gemIconBtn]");
     const widget = footerRow.children[1];
     assert.equal(widget.id, "gtu-sidebar-usage", "Widget should sit immediately before settings cog");
-    assert.equal(footerRow.children[2], cogBtn, "Settings cog should remain right after widget");
+    assert.equal(footerRow.children[2], gemIconBtn, "Settings cog wrapper should remain right after widget");
 
     const lines = widget.children.map((line) => line.textContent);
     console.log("Rendered lines:", lines);
     console.log("Tooltip:\n" + widget.title);
 
-    assert.equal(lines[0], "\u20225h77%\u00b72h22m", "5h line should match compact point form");
-    assert.equal(lines[1], "\u2022Wk10%\u00b74d6h", "Weekly line should match compact point form");
+    assert.equal(lines[0], "\u20225h100%\u00b71h45m", "5h line should show 100% and 1h45m");
+    assert.equal(lines[1], "\u2022Wk11%\u00b74d12h", "Weekly line should show 11% and 4d12h");
 
-    // Verify severity classes (77% => gtu-warn, 10% => normal)
+    // Verify severity classes (100% => gtu-crit, 11% => normal)
     const pct5h = widget.children[0].children[2];
     const pctWk = widget.children[1].children[2];
-    assert.ok(pct5h.className.includes("gtu-warn"), "77% should get warn class");
-    assert.ok(!pctWk.className.includes("gtu-warn") && !pctWk.className.includes("gtu-crit"), "10% should be normal");
+    assert.ok(pct5h.className.includes("gtu-crit"), "100% should get crit class");
+    assert.ok(!pctWk.className.includes("gtu-warn") && !pctWk.className.includes("gtu-crit"), "11% should be normal");
 
     // Verify cache saved
-    assert.ok(storage.has("gtu_usage_cache_v1_u0"), "Usage should be cached in localStorage");
+    assert.ok(storage.has("gtu_usage_cache_v2_u0"), "Usage should be cached in localStorage");
 
     // Verify click navigates to /usage
     const clickFn = widget.listeners.get("click");

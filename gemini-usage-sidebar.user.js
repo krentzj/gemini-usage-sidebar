@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.0.1
+// @version      1.1.0
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -21,9 +21,32 @@
   // ---------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------
-  const RPC_QUOTA = "qpEbW"; // BardFrontendService.CheckGeminiQuota
+  const GQL_PATH = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
+  const DEFAULT_GQL_SIG = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=";
+  const DEFAULT_GQL_VARS = JSON.stringify({
+    includeUsageLimits: true,
+    g1Request: {
+      entrypoints: [
+        "GEMINI_USAGE_SETTINGS_UPGRADE_BANNER",
+        "GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD",
+        "GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER"
+      ]
+    },
+    workspaceRequest: {
+      recommendationsForSurfaceRequests: [
+        {
+          recommendationSurface: {
+            rpOnramp: "GEMINI_CHAT_USAGE_LIMITS_UPSELL",
+            version: "1"
+          },
+          maxRecommendationCount: 1
+        }
+      ]
+    }
+  });
+
+  const RPC_QUOTA = "qpEbW"; // Fallback: BardFrontendService.CheckGeminiQuota
   const COMPUTE_ACTION = 2;
-  const ARGS_COMPUTE = JSON.stringify([[[1, 2]]]);
   const SHORT_WINDOW_MAX_MS = 6 * 60 * 60 * 1000; // >6h reset => weekly window
 
   const POLL_INTERVAL_MS = 2 * 60 * 1000; // 2 min while visible
@@ -33,8 +56,10 @@
 
   const WIDGET_ID = "gtu-sidebar-usage";
   const STYLE_ID = "gtu-sidebar-usage-style";
-  const CACHE_PREFIX = "gtu_usage_cache_v1_u";
+  const CACHE_PREFIX = "gtu_usage_cache_v2_u";
+  const GQL_URL_KEY = "gtu_gql_query_v1";
 
+  const GQL_RE = /\/graphql\/schemas\/GEMINI_WEB_GRAPHQL\/executeQuery\b/;
   const BATCH_RE = /\/batchexecute\b/;
   const GEN_RE = /\/StreamGenerate\b/;
 
@@ -55,8 +80,118 @@
     return authPrefix() + "/usage";
   }
 
+  function buildDefaultGqlUrl() {
+    const qs = new URLSearchParams({
+      query_signature: DEFAULT_GQL_SIG,
+      variables: DEFAULT_GQL_VARS
+    });
+    return authPrefix() + GQL_PATH + "?" + qs.toString();
+  }
+
+  function getSavedGqlQuery() {
+    try {
+      const raw = localStorage.getItem(GQL_URL_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.sig && parsed.vars) {
+        const qs = new URLSearchParams({
+          query_signature: parsed.sig,
+          variables: parsed.vars
+        });
+        return authPrefix() + GQL_PATH + "?" + qs.toString();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function saveGqlQueryFromUrl(u) {
+    try {
+      const url = new URL(u, location.origin);
+      const sig = url.searchParams.get("query_signature");
+      const vars = url.searchParams.get("variables");
+      if (sig && vars && vars.includes("includeUsageLimits")) {
+        localStorage.setItem(GQL_URL_KEY, JSON.stringify({ sig, vars }));
+      }
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------------------
-  // batchexecute response parsing (qpEbW)
+  // GraphQL getUsageInfo parsing (primary: both 5h + weekly pools)
+  // ---------------------------------------------------------------------------
+  function stripXssi(text) {
+    if (typeof text !== "string") return "";
+    return text.replace(/^\)\]\}'\s*\n?/, "").trim();
+  }
+
+  function parseIsoMs(iso) {
+    if (typeof iso !== "string" || !iso) return null;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function findUsagePools(node, out) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) findUsagePools(item, out);
+      return;
+    }
+    if (Array.isArray(node.pools)) {
+      for (const p of node.pools) {
+        if (p && typeof p === "object" && typeof p.poolType === "string") {
+          out.push(p);
+        }
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (key === "pools") continue;
+      findUsagePools(node[key], out);
+    }
+  }
+
+  function parseGraphQLUsage(text, now) {
+    const cleaned = stripXssi(text);
+    if (!cleaned || (cleaned[0] !== "[" && cleaned[0] !== "{")) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (_) {
+      return null;
+    }
+
+    const pools = [];
+    findUsagePools(parsed, pools);
+    if (!pools.length) return null;
+
+    let shortWin = null;
+    let weeklyWin = null;
+
+    for (const p of pools) {
+      if (typeof p.percentageUsed !== "number" || !Number.isFinite(p.percentageUsed)) continue;
+      const pctRaw = p.percentageUsed <= 1.5 ? p.percentageUsed * 100 : p.percentageUsed;
+      const resetsAt = parseIsoMs(p.gxu && p.gxu.windowRefreshesAt);
+      const expired = resetsAt != null && resetsAt <= now;
+      const entry = {
+        pct: expired ? 0 : Math.max(0, Math.min(100, pctRaw)),
+        resetsAt
+      };
+
+      const type = p.poolType.toUpperCase();
+      if (type.includes("FIVE_HOURLY") || type.includes("HOURLY") || type.includes("SHORT")) {
+        shortWin = entry;
+      } else if (type.includes("WEEKLY")) {
+        weeklyWin = entry;
+      } else if (resetsAt != null) {
+        if (resetsAt - now > SHORT_WINDOW_MAX_MS) weeklyWin = weeklyWin || entry;
+        else shortWin = shortWin || entry;
+      }
+    }
+
+    if (!shortWin && !weeklyWin) return null;
+    return { short: shortWin, weekly: weeklyWin };
+  }
+
+  // ---------------------------------------------------------------------------
+  // batchexecute fallback parsing (qpEbW)
   // ---------------------------------------------------------------------------
   function parseBatchEnvelopes(text) {
     const out = [];
@@ -93,19 +228,15 @@
   function extractQuotaRows(text) {
     const rows = [];
     let sawQuota = false;
-    let error = null;
     for (const env of parseBatchEnvelopes(text)) {
       if (env.rpc !== RPC_QUOTA) continue;
       sawQuota = true;
-      if (env.error != null) {
-        error = env.error;
-        continue;
-      }
+      if (env.error != null) continue;
       if (Array.isArray(env.data) && Array.isArray(env.data[0])) {
         rows.push(...env.data[0]);
       }
     }
-    return { sawQuota, rows, error };
+    return { sawQuota, rows };
   }
 
   function toNum(v) {
@@ -118,28 +249,31 @@
     return t[0] * 1000 + Math.round((t[1] || 0) / 1e6);
   }
 
-  function parseRow(r) {
+  function parseBatchRow(r) {
     if (!Array.isArray(r)) return null;
     const ctx = Array.isArray(r[0]) ? r[0] : [];
-    const action = toNum(ctx[1]);
-    if (action == null) return null;
+    const action = ctx.length ? toNum(ctx[1]) : COMPUTE_ACTION;
+    if (action !== COMPUTE_ACTION) return null;
+    const pct = toNum(r[2]);
+    if (pct == null) return null;
     return {
-      mode: toNum(ctx[0]),
-      action,
       unit: toNum(r[1]),
-      pct: Math.max(0, toNum(r[2]) || 0),
+      pct: Math.max(0, pct),
       resetsAt: tsToMs(r[3])
     };
   }
 
-  function parseComputeWindows(rawRows, now) {
-    const parsed = (rawRows || []).map(parseRow).filter((r) => r && r.action === COMPUTE_ACTION);
+  function parseBatchWindows(rawRows, now) {
+    const parsed = (rawRows || []).map(parseBatchRow).filter(Boolean);
     if (!parsed.length) return null;
 
-    const byUnit = new Map();
-    for (const r of parsed) byUnit.set(r.unit, r);
+    const byKey = new Map();
+    for (const r of parsed) {
+      const k = r.unit + ":" + (r.resetsAt || 0);
+      byKey.set(k, r);
+    }
 
-    const list = [...byUnit.values()].sort(
+    const list = [...byKey.values()].sort(
       (a, b) => (a.resetsAt || 0) - (b.resetsAt || 0) || (a.unit || 0) - (b.unit || 0)
     );
     let shortWin = null;
@@ -256,13 +390,11 @@
     } catch (_) {}
   }
 
-  function applyRows(rawRows) {
-    const now = Date.now();
-    const windows = parseComputeWindows(rawRows, now);
+  function applyWindows(windows) {
     if (!windows) return false;
     if (windows.short) state.short = windows.short;
     if (windows.weekly) state.weekly = windows.weekly;
-    state.updatedAt = now;
+    state.updatedAt = Date.now();
     state.error = null;
     saveCache();
     renderWidget();
@@ -270,7 +402,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Network: direct qpEbW fetch + passive fetch/XHR interception
+  // Network: GraphQL getUsageInfo (primary) + qpEbW fallback + passive sniffing
   // ---------------------------------------------------------------------------
   const nativeFetch = window.fetch.bind(window);
   let reqSeq = Math.floor(Math.random() * 9000) + 1000;
@@ -284,53 +416,79 @@
     }, delayMs);
   }
 
-  async function refreshQuota() {
-    if (inFlight) return inFlight;
+  async function fetchViaGraphQL() {
+    const candidates = [];
+    const saved = getSavedGqlQuery();
+    if (saved) candidates.push(saved);
+    const def = buildDefaultGqlUrl();
+    if (!candidates.includes(def)) candidates.push(def);
 
+    for (const url of candidates) {
+      try {
+        const res = await nativeFetch(url, {
+          method: "GET",
+          credentials: "include",
+          headers: { "x-same-domain": "1" }
+        });
+        if (!res.ok) continue;
+        const text = await res.text();
+        const windows = parseGraphQLUsage(text, Date.now());
+        if (windows) return windows;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async function fetchViaBatchFallback() {
     const W = window.WIZ_global_data;
     const at = W && W.SNlM0e;
-    if (!at) return false;
+    if (!at) return null;
+    try {
+      const qs = new URLSearchParams({
+        rpcids: RPC_QUOTA,
+        "source-path": location.pathname.replace(/^\/u\/\d+/, "") || "/app",
+        bl: W.cfb2h || "",
+        "f.sid": W.FdrFJe || "",
+        hl: document.documentElement.lang || "en",
+        _reqid: String((reqSeq += 100000)),
+        rt: "c"
+      });
+      const body = new URLSearchParams({
+        "f.req": JSON.stringify([[[RPC_QUOTA, "[]", null, "generic"]]]),
+        at
+      });
+      const res = await nativeFetch(authPrefix() + "/_/BardChatUi/data/batchexecute?" + qs.toString(), {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "x-same-domain": "1"
+        },
+        body
+      });
+      if (!res.ok) return null;
+      const { sawQuota, rows } = extractQuotaRows(await res.text());
+      if (sawQuota && rows.length) {
+        return parseBatchWindows(rows, Date.now());
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function refreshQuota() {
+    if (inFlight) return inFlight;
 
     state.loading = true;
     updateLoadingVisual();
 
     inFlight = (async () => {
       try {
-        const qs = new URLSearchParams({
-          rpcids: RPC_QUOTA,
-          "source-path": location.pathname.replace(/^\/u\/\d+/, "") || "/app",
-          bl: W.cfb2h || "",
-          "f.sid": W.FdrFJe || "",
-          hl: document.documentElement.lang || "en",
-          _reqid: String((reqSeq += 100000)),
-          rt: "c"
-        });
-        const body = new URLSearchParams({
-          "f.req": JSON.stringify([[[RPC_QUOTA, ARGS_COMPUTE, null, "generic"]]]),
-          at
-        });
+        const gqlWindows = await fetchViaGraphQL();
+        if (gqlWindows) return applyWindows(gqlWindows);
 
-        const res = await nativeFetch(authPrefix() + "/_/BardChatUi/data/batchexecute?" + qs.toString(), {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "x-same-domain": "1"
-          },
-          body
-        });
+        const batchWindows = await fetchViaBatchFallback();
+        if (batchWindows) return applyWindows(batchWindows);
 
-        if (!res.ok) {
-          state.error = "HTTP " + res.status;
-          return false;
-        }
-
-        const text = await res.text();
-        const { sawQuota, rows, error } = extractQuotaRows(text);
-        if (sawQuota && rows.length) {
-          return applyRows(rows);
-        }
-        if (error != null) state.error = String(error);
         return false;
       } catch (err) {
         state.error = String((err && err.message) || err);
@@ -354,14 +512,27 @@
     }
   }
 
-  function isQuotaUrl(u) {
+  function isQuotaBatchUrl(u) {
     return BATCH_RE.test(u) && u.indexOf(RPC_QUOTA) !== -1;
   }
 
-  function sniffQuotaText(text) {
+  function sniffGraphQL(url, text) {
+    try {
+      const windows = parseGraphQLUsage(text, Date.now());
+      if (windows) {
+        saveGqlQueryFromUrl(url);
+        applyWindows(windows);
+      }
+    } catch (_) {}
+  }
+
+  function sniffBatch(text) {
     try {
       const { sawQuota, rows } = extractQuotaRows(text);
-      if (sawQuota && rows.length) applyRows(rows);
+      if (sawQuota && rows.length) {
+        const windows = parseBatchWindows(rows, Date.now());
+        if (windows) applyWindows(windows);
+      }
     } catch (_) {}
   }
 
@@ -369,8 +540,10 @@
   window.fetch = function (input, init) {
     const u = urlOf(input);
     const p = nativeFetch(input, init);
-    if (isQuotaUrl(u)) {
-      p.then((res) => res.clone().text()).then(sniffQuotaText).catch(() => {});
+    if (GQL_RE.test(u)) {
+      p.then((res) => res.clone().text()).then((t) => sniffGraphQL(u, t)).catch(() => {});
+    } else if (isQuotaBatchUrl(u)) {
+      p.then((res) => res.clone().text()).then(sniffBatch).catch(() => {});
     } else if (GEN_RE.test(u)) {
       p.then((res) => res.clone().text())
         .then(() => scheduleRefresh(POST_GEN_DELAY_MS))
@@ -390,11 +563,19 @@
   };
   XMLHttpRequest.prototype.send = function () {
     const u = this.__gtuUrl || "";
-    if (isQuotaUrl(u)) {
+    if (GQL_RE.test(u)) {
       this.addEventListener("load", () => {
         try {
           if (this.responseType === "" || this.responseType === "text") {
-            sniffQuotaText(this.responseText);
+            sniffGraphQL(u, this.responseText);
+          }
+        } catch (_) {}
+      });
+    } else if (isQuotaBatchUrl(u)) {
+      this.addEventListener("load", () => {
+        try {
+          if (this.responseType === "" || this.responseType === "text") {
+            sniffBatch(this.responseText);
           }
         } catch (_) {}
       });
@@ -574,7 +755,6 @@
       if (!isVisible(el)) continue;
       const r = el.getBoundingClientRect();
       if (!isBottomLeftSidebarRect(r)) continue;
-      // Prefer bottom-most, right-most within the left sidebar
       const score = r.bottom * 2 + r.right;
       if (score > bestScore) {
         bestScore = score;
@@ -822,7 +1002,6 @@
       const slotRect = cogSlot.getBoundingClientRect();
       const gap = slotRect.left - elRect.right;
       if (gap > 18) {
-        // cogSlot likely has margin-left: auto splitting free space; pull it right next to widget
         cogSlot.style.marginLeft = "0px";
       }
 
@@ -880,23 +1059,14 @@
     }, 300);
   }
 
-  function waitForTokenAndFetch(attempt) {
-    if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-      // If passive sniff already got a fresh reading in the last 10s, skip duplicate call
-      if (Date.now() - state.updatedAt > 10000) {
-        refreshQuota();
-      }
-      return;
-    }
-    if (attempt < 25) {
-      setTimeout(() => waitForTokenAndFetch(attempt + 1), 600);
-    }
-  }
-
   function start() {
     loadCache();
     renderWidget();
-    waitForTokenAndFetch(0);
+
+    // Fetch right away if we haven't already sniffed fresh data
+    if (Date.now() - state.updatedAt > 10000) {
+      refreshQuota();
+    }
 
     const mo = new MutationObserver((muts) => {
       if (widgetEl && muts.every((m) => m.target === widgetEl || widgetEl.contains(m.target))) {

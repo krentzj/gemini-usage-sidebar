@@ -10,7 +10,7 @@ A minimal Tampermonkey userscript for `gemini.google.com` that shows your **5-ho
 ## Features
 
 - **Tiny & unobtrusive** — `9.5px` tabular-numeral text tucked just to the left of the sidebar settings cog (automatically hides when the sidebar is collapsed).
-- **Live data** — reads Gemini's own `qpEbW` (`BardFrontendService.CheckGeminiQuota`) quota RPC directly in the page, refreshes right after replies finish, polls quietly every 2 minutes while visible, and ticks reset countdowns locally every 30 seconds.
+- **Live data** — reads Gemini's own GraphQL `getUsageInfo` (`GXU_FIVE_HOURLY` + `GXU_WEEKLY`) query directly in the page (with `qpEbW` fallback), refreshes right after replies finish, polls quietly every 2 minutes while visible, and ticks reset countdowns locally every 30 seconds.
 - **Helpful cues** — subtle amber highlight at `>= 75%`, red at `>= 90%`, full reset times on hover, click to open Gemini's Usage limits page (`/usage`), `Shift+Click` to force refresh.
 - **Light & dark mode** — adapts automatically to Gemini's theme and uses zero `innerHTML` (safe under Google's Trusted Types CSP).
 
