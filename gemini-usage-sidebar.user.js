@@ -1,0 +1,944 @@
+// ==UserScript==
+// @name         Gemini Sidebar Usage Limits
+// @namespace    https://github.com/krentzj/gemini-usage-sidebar
+// @version      1.0.0
+// @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
+// @author       Jeremy Krentz
+// @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
+// @downloadURL  https://raw.githubusercontent.com/krentzj/gemini-usage-sidebar/main/gemini-usage-sidebar.user.js
+// @updateURL    https://raw.githubusercontent.com/krentzj/gemini-usage-sidebar/main/gemini-usage-sidebar.user.js
+// @match        https://gemini.google.com/*
+// @grant        none
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  if (window.__geminiTinyUsageLoaded) return;
+  window.__geminiTinyUsageLoaded = true;
+
+  // ---------------------------------------------------------------------------
+  // Constants
+  // ---------------------------------------------------------------------------
+  const RPC_QUOTA = "qpEbW"; // BardFrontendService.CheckGeminiQuota
+  const COMPUTE_ACTION = 2;
+  const ARGS_COMPUTE = JSON.stringify([[[1, 2]]]);
+  const SHORT_WINDOW_MAX_MS = 6 * 60 * 60 * 1000; // >6h reset => weekly window
+
+  const POLL_INTERVAL_MS = 2 * 60 * 1000; // 2 min while visible
+  const TICK_INTERVAL_MS = 30 * 1000; // 30s local countdown tick
+  const POST_GEN_DELAY_MS = 2500; // refresh shortly after a reply finishes
+  const STALE_ON_VISIBLE_MS = 60 * 1000;
+
+  const WIDGET_ID = "gtu-sidebar-usage";
+  const STYLE_ID = "gtu-sidebar-usage-style";
+  const CACHE_PREFIX = "gtu_usage_cache_v1_u";
+
+  const BATCH_RE = /\/batchexecute\b/;
+  const GEN_RE = /\/StreamGenerate\b/;
+
+  // ---------------------------------------------------------------------------
+  // Account & URL helpers
+  // ---------------------------------------------------------------------------
+  function authPrefix() {
+    const m = location.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
+    return m ? m[0] : "";
+  }
+
+  function authIndex() {
+    const m = location.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function usagePageUrl() {
+    return authPrefix() + "/usage";
+  }
+
+  // ---------------------------------------------------------------------------
+  // batchexecute response parsing (qpEbW)
+  // ---------------------------------------------------------------------------
+  function parseBatchEnvelopes(text) {
+    const out = [];
+    if (typeof text !== "string") return out;
+    const lines = text.split("\n");
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s.startsWith("[")) continue;
+      let arr;
+      try {
+        arr = JSON.parse(s);
+      } catch (_) {
+        continue;
+      }
+      if (!Array.isArray(arr)) continue;
+      for (const env of arr) {
+        if (!Array.isArray(env) || env[0] !== "wrb.fr") continue;
+        let data = null;
+        if (typeof env[2] === "string") {
+          try {
+            data = JSON.parse(env[2]);
+          } catch (_) {}
+        }
+        out.push({
+          rpc: env[1],
+          data,
+          error: Array.isArray(env[5]) ? env[5][0] : null
+        });
+      }
+    }
+    return out;
+  }
+
+  function extractQuotaRows(text) {
+    const rows = [];
+    let sawQuota = false;
+    let error = null;
+    for (const env of parseBatchEnvelopes(text)) {
+      if (env.rpc !== RPC_QUOTA) continue;
+      sawQuota = true;
+      if (env.error != null) {
+        error = env.error;
+        continue;
+      }
+      if (Array.isArray(env.data) && Array.isArray(env.data[0])) {
+        rows.push(...env.data[0]);
+      }
+    }
+    return { sawQuota, rows, error };
+  }
+
+  function toNum(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function tsToMs(t) {
+    if (!Array.isArray(t) || typeof t[0] !== "number") return null;
+    return t[0] * 1000 + Math.round((t[1] || 0) / 1e6);
+  }
+
+  function parseRow(r) {
+    if (!Array.isArray(r)) return null;
+    const ctx = Array.isArray(r[0]) ? r[0] : [];
+    const action = toNum(ctx[1]);
+    if (action == null) return null;
+    return {
+      mode: toNum(ctx[0]),
+      action,
+      unit: toNum(r[1]),
+      pct: Math.max(0, toNum(r[2]) || 0),
+      resetsAt: tsToMs(r[3])
+    };
+  }
+
+  function parseComputeWindows(rawRows, now) {
+    const parsed = (rawRows || []).map(parseRow).filter((r) => r && r.action === COMPUTE_ACTION);
+    if (!parsed.length) return null;
+
+    const byUnit = new Map();
+    for (const r of parsed) byUnit.set(r.unit, r);
+
+    const list = [...byUnit.values()].sort(
+      (a, b) => (a.resetsAt || 0) - (b.resetsAt || 0) || (a.unit || 0) - (b.unit || 0)
+    );
+    let shortWin = null;
+    let weeklyWin = null;
+
+    if (list.length >= 2) {
+      shortWin = list[0];
+      weeklyWin = list[list.length - 1];
+    } else {
+      const only = list[0];
+      const dist = only.resetsAt ? only.resetsAt - now : 0;
+      if (dist > SHORT_WINDOW_MAX_MS) weeklyWin = only;
+      else shortWin = only;
+    }
+
+    const pick = (w) => {
+      if (!w) return null;
+      const expired = w.resetsAt != null && w.resetsAt <= now;
+      return {
+        pct: expired ? 0 : w.pct,
+        resetsAt: w.resetsAt
+      };
+    };
+
+    return {
+      short: pick(shortWin),
+      weekly: pick(weeklyWin)
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Formatting helpers
+  // ---------------------------------------------------------------------------
+  function formatCountdown(resetsAt, now) {
+    if (!resetsAt) return "";
+    const diff = resetsAt - now;
+    if (diff <= 0) return "now";
+    if (diff < 60000) return "<1m";
+    const totalMin = Math.round(diff / 60000);
+    if (totalMin < 60) return totalMin + "m";
+    const totalHours = Math.floor(totalMin / 60);
+    const remMin = totalMin % 60;
+    if (totalHours < 24) {
+      return remMin > 0 ? totalHours + "h" + remMin + "m" : totalHours + "h";
+    }
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    return remHours > 0 ? days + "d" + remHours + "h" : days + "d";
+  }
+
+  function formatClock(resetsAt, now) {
+    if (!resetsAt) return "";
+    const d = new Date(resetsAt);
+    const n = new Date(now);
+    const sameDay =
+      d.getFullYear() === n.getFullYear() &&
+      d.getMonth() === n.getMonth() &&
+      d.getDate() === n.getDate();
+    const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (sameDay) return time;
+    const date = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return date + " at " + time;
+  }
+
+  function formatPct(pct) {
+    if (pct == null || !Number.isFinite(pct)) return "--";
+    return Math.round(pct) + "%";
+  }
+
+  function severityClass(pct) {
+    if (pct == null) return "";
+    if (pct >= 90) return "gtu-crit";
+    if (pct >= 75) return "gtu-warn";
+    return "";
+  }
+
+  // ---------------------------------------------------------------------------
+  // State & cache
+  // ---------------------------------------------------------------------------
+  const state = {
+    short: null,
+    weekly: null,
+    updatedAt: 0,
+    loading: false,
+    error: null
+  };
+
+  function cacheKey() {
+    return CACHE_PREFIX + authIndex();
+  }
+
+  function loadCache() {
+    try {
+      const raw = localStorage.getItem(cacheKey());
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return;
+      if (parsed.short) state.short = parsed.short;
+      if (parsed.weekly) state.weekly = parsed.weekly;
+      if (parsed.updatedAt) state.updatedAt = parsed.updatedAt;
+    } catch (_) {}
+  }
+
+  function saveCache() {
+    try {
+      localStorage.setItem(
+        cacheKey(),
+        JSON.stringify({
+          short: state.short,
+          weekly: state.weekly,
+          updatedAt: state.updatedAt
+        })
+      );
+    } catch (_) {}
+  }
+
+  function applyRows(rawRows) {
+    const now = Date.now();
+    const windows = parseComputeWindows(rawRows, now);
+    if (!windows) return false;
+    if (windows.short) state.short = windows.short;
+    if (windows.weekly) state.weekly = windows.weekly;
+    state.updatedAt = now;
+    state.error = null;
+    saveCache();
+    renderWidget();
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Network: direct qpEbW fetch + passive fetch/XHR interception
+  // ---------------------------------------------------------------------------
+  const nativeFetch = window.fetch.bind(window);
+  let reqSeq = Math.floor(Math.random() * 9000) + 1000;
+  let inFlight = null;
+  let postGenTimer = null;
+
+  function scheduleRefresh(delayMs) {
+    clearTimeout(postGenTimer);
+    postGenTimer = setTimeout(() => {
+      refreshQuota();
+    }, delayMs);
+  }
+
+  async function refreshQuota() {
+    if (inFlight) return inFlight;
+
+    const W = window.WIZ_global_data;
+    const at = W && W.SNlM0e;
+    if (!at) return false;
+
+    state.loading = true;
+    updateLoadingVisual();
+
+    inFlight = (async () => {
+      try {
+        const qs = new URLSearchParams({
+          rpcids: RPC_QUOTA,
+          "source-path": location.pathname.replace(/^\/u\/\d+/, "") || "/app",
+          bl: W.cfb2h || "",
+          "f.sid": W.FdrFJe || "",
+          hl: document.documentElement.lang || "en",
+          _reqid: String((reqSeq += 100000)),
+          rt: "c"
+        });
+        const body = new URLSearchParams({
+          "f.req": JSON.stringify([[[RPC_QUOTA, ARGS_COMPUTE, null, "generic"]]]),
+          at
+        });
+
+        const res = await nativeFetch(authPrefix() + "/_/BardChatUi/data/batchexecute?" + qs.toString(), {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "x-same-domain": "1"
+          },
+          body
+        });
+
+        if (!res.ok) {
+          state.error = "HTTP " + res.status;
+          return false;
+        }
+
+        const text = await res.text();
+        const { sawQuota, rows, error } = extractQuotaRows(text);
+        if (sawQuota && rows.length) {
+          return applyRows(rows);
+        }
+        if (error != null) state.error = String(error);
+        return false;
+      } catch (err) {
+        state.error = String((err && err.message) || err);
+        return false;
+      } finally {
+        state.loading = false;
+        inFlight = null;
+        updateLoadingVisual();
+        renderWidget();
+      }
+    })();
+
+    return inFlight;
+  }
+
+  function urlOf(input) {
+    try {
+      return typeof input === "string" ? input : (input && input.url) || String(input);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isQuotaUrl(u) {
+    return BATCH_RE.test(u) && u.indexOf(RPC_QUOTA) !== -1;
+  }
+
+  function sniffQuotaText(text) {
+    try {
+      const { sawQuota, rows } = extractQuotaRows(text);
+      if (sawQuota && rows.length) applyRows(rows);
+    } catch (_) {}
+  }
+
+  // Hook fetch
+  window.fetch = function (input, init) {
+    const u = urlOf(input);
+    const p = nativeFetch(input, init);
+    if (isQuotaUrl(u)) {
+      p.then((res) => res.clone().text()).then(sniffQuotaText).catch(() => {});
+    } else if (GEN_RE.test(u)) {
+      p.then((res) => res.clone().text())
+        .then(() => scheduleRefresh(POST_GEN_DELAY_MS))
+        .catch(() => {});
+    }
+    return p;
+  };
+
+  // Hook XHR
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (_method, url) {
+    try {
+      this.__gtuUrl = String(url || "");
+    } catch (_) {}
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    const u = this.__gtuUrl || "";
+    if (isQuotaUrl(u)) {
+      this.addEventListener("load", () => {
+        try {
+          if (this.responseType === "" || this.responseType === "text") {
+            sniffQuotaText(this.responseText);
+          }
+        } catch (_) {}
+      });
+    } else if (GEN_RE.test(u)) {
+      this.addEventListener("loadend", () => scheduleRefresh(POST_GEN_DELAY_MS));
+    }
+    return origSend.apply(this, arguments);
+  };
+
+  // ---------------------------------------------------------------------------
+  // Styling (Trusted-Types safe: uses textContent only, zero innerHTML)
+  // ---------------------------------------------------------------------------
+  function ensureStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${WIDGET_ID} {
+        display: inline-flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: flex-start;
+        flex: 0 0 auto;
+        margin-left: auto;
+        margin-right: 4px;
+        padding: 2px 4px;
+        border-radius: 6px;
+        font-family: "Google Sans", "Google Sans Text", Roboto, system-ui, -apple-system, sans-serif;
+        font-size: 9.5px;
+        line-height: 1.25;
+        letter-spacing: -0.01em;
+        font-variant-numeric: tabular-nums;
+        color: #5f6368;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        text-decoration: none;
+        background: transparent;
+        transition: background-color 120ms ease, opacity 150ms ease;
+        box-sizing: border-box;
+      }
+      #${WIDGET_ID}:hover {
+        background: rgba(60, 64, 67, 0.08);
+      }
+      #${WIDGET_ID}.gtu-dark {
+        color: #9aa0a6;
+      }
+      #${WIDGET_ID}.gtu-dark:hover {
+        background: rgba(232, 234, 237, 0.08);
+      }
+      #${WIDGET_ID}.gtu-loading {
+        opacity: 0.55;
+      }
+      #${WIDGET_ID}.gtu-fixed {
+        position: fixed;
+        margin: 0;
+        z-index: 95;
+        transform: translateY(-50%);
+      }
+      #${WIDGET_ID} .gtu-line {
+        display: flex;
+        align-items: baseline;
+        gap: 2.5px;
+      }
+      #${WIDGET_ID} .gtu-bullet {
+        opacity: 0.65;
+      }
+      #${WIDGET_ID} .gtu-lbl {
+        opacity: 0.85;
+      }
+      #${WIDGET_ID} .gtu-pct {
+        font-weight: 600;
+        color: #3c4043;
+      }
+      #${WIDGET_ID}.gtu-dark .gtu-pct {
+        color: #e3e3e3;
+      }
+      #${WIDGET_ID} .gtu-pct.gtu-warn {
+        color: #b06000;
+      }
+      #${WIDGET_ID}.gtu-dark .gtu-pct.gtu-warn {
+        color: #f6ad55;
+      }
+      #${WIDGET_ID} .gtu-pct.gtu-crit {
+        color: #c5221f;
+      }
+      #${WIDGET_ID}.gtu-dark .gtu-pct.gtu-crit {
+        color: #f28b82;
+      }
+      #${WIDGET_ID} .gtu-sep {
+        opacity: 0.5;
+      }
+      #${WIDGET_ID} .gtu-rst {
+        opacity: 0.85;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function isDarkTheme() {
+    try {
+      if (document.body.classList.contains("dark-theme") || document.documentElement.classList.contains("dark-theme")) {
+        return true;
+      }
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (m) {
+        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+        return lum < 128;
+      }
+    } catch (_) {}
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sidebar settings cog discovery & mounting
+  // ---------------------------------------------------------------------------
+  let widgetEl = null;
+  let row5h = null;
+  let rowWk = null;
+  let mountMode = "none"; // "inline" | "fixed" | "none"
+  let trackedCog = null;
+  let cogResizeObserver = null;
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 12 || r.height < 12) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  }
+
+  function isBottomLeftSidebarRect(r) {
+    return (
+      r.left >= 0 &&
+      r.right <= Math.min(440, window.innerWidth * 0.6) &&
+      r.top >= window.innerHeight * 0.55 &&
+      r.bottom <= window.innerHeight + 8
+    );
+  }
+
+  function findSettingsCog() {
+    const selectors = [
+      '[data-test-id*="settings" i]',
+      'button[aria-label*="Settings" i]',
+      'a[aria-label*="Settings" i]',
+      '[role="button"][aria-label*="Settings" i]',
+      'button[mattooltip*="Settings" i]',
+      'button[data-tooltip*="Settings" i]'
+    ];
+
+    const candidates = new Set();
+
+    // 1. Direct attribute matches
+    for (const sel of selectors) {
+      document.querySelectorAll(sel).forEach((el) => {
+        const btn = el.closest('button, a, [role="button"]') || el;
+        candidates.add(btn);
+      });
+    }
+
+    // 2. Material icon "settings" / "settings_outlined" inside any button
+    document.querySelectorAll("mat-icon, .material-icons, .material-symbols-outlined, .google-symbols").forEach((ic) => {
+      const fonticon = (ic.getAttribute("fonticon") || "").toLowerCase();
+      const txt = (ic.textContent || "").trim().toLowerCase();
+      if (fonticon === "settings" || fonticon === "settings_outlined" || txt === "settings" || txt === "settings_outlined") {
+        const btn = ic.closest('button, a, [role="button"]');
+        if (btn) candidates.add(btn);
+      }
+    });
+
+    // Pick the visible candidate in the bottom-left sidebar closest to the bottom
+    let best = null;
+    let bestScore = -Infinity;
+    for (const el of candidates) {
+      if (el.id === WIDGET_ID || (widgetEl && widgetEl.contains(el))) continue;
+      if (!isVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (!isBottomLeftSidebarRect(r)) continue;
+      // Prefer bottom-most, right-most within the left sidebar
+      const score = r.bottom * 2 + r.right;
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) return best;
+
+    // 3. Structural fallback: rightmost small icon button at the bottom of the left sidebar
+    const navRoot = document.querySelector('bard-sidenav, mat-sidenav, [role="navigation"]');
+    if (navRoot) {
+      navRoot.querySelectorAll('button, a, [role="button"]').forEach((el) => {
+        if (el.id === WIDGET_ID || (widgetEl && widgetEl.contains(el))) return;
+        if (!isVisible(el)) return;
+        const r = el.getBoundingClientRect();
+        if (!isBottomLeftSidebarRect(r)) return;
+        if (r.width > 56 || r.height > 56) return;
+        const score = r.bottom * 2 + r.right;
+        if (score > bestScore) {
+          bestScore = score;
+          best = el;
+        }
+      });
+    }
+    return best;
+  }
+
+  function findFooterRowAndSlot(cogBtn) {
+    let slot = cogBtn;
+    while (slot.parentElement && slot.parentElement !== document.body) {
+      const parent = slot.parentElement;
+      const pr = parent.getBoundingClientRect();
+      // Climb through tight wrappers around the icon button
+      if (pr.width <= 90 && pr.height <= 80) {
+        slot = parent;
+        continue;
+      }
+      const cs = getComputedStyle(parent);
+      const isHorizFlex =
+        (cs.display === "flex" || cs.display === "inline-flex") &&
+        (cs.flexDirection === "row" || cs.flexDirection === "row-reverse");
+      if (isHorizFlex && pr.width >= 160 && pr.height <= 100) {
+        return { footerRow: parent, cogSlot: slot };
+      }
+      break;
+    }
+    return null;
+  }
+
+  function createRowElements(labelText) {
+    const line = document.createElement("div");
+    line.className = "gtu-line";
+
+    const bullet = document.createElement("span");
+    bullet.className = "gtu-bullet";
+    bullet.textContent = "\u2022";
+
+    const lbl = document.createElement("span");
+    lbl.className = "gtu-lbl";
+    lbl.textContent = labelText;
+
+    const pct = document.createElement("span");
+    pct.className = "gtu-pct";
+    pct.textContent = "--";
+
+    const sep = document.createElement("span");
+    sep.className = "gtu-sep";
+    sep.textContent = "\u00b7";
+
+    const rst = document.createElement("span");
+    rst.className = "gtu-rst";
+    rst.textContent = "--";
+
+    line.append(bullet, lbl, pct, sep, rst);
+    return { line, pct, sep, rst };
+  }
+
+  function ensureWidgetElement() {
+    if (widgetEl) return widgetEl;
+    ensureStyles();
+
+    const el = document.createElement("div");
+    el.id = WIDGET_ID;
+    el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("aria-label", "Gemini usage limits");
+
+    row5h = createRowElements("5h");
+    rowWk = createRowElements("Wk");
+    el.append(row5h.line, rowWk.line);
+
+    const handleActivate = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.shiftKey || ev.altKey) {
+        refreshQuota();
+        return;
+      }
+      const target = usagePageUrl();
+      if (location.pathname === target) {
+        refreshQuota();
+      } else {
+        location.assign(target);
+      }
+    };
+
+    el.addEventListener("click", handleActivate);
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") handleActivate(ev);
+    });
+
+    widgetEl = el;
+    return el;
+  }
+
+  function updateRow(row, win, now) {
+    if (!win) {
+      row.pct.textContent = "--";
+      row.pct.className = "gtu-pct";
+      row.sep.style.display = "none";
+      row.rst.style.display = "none";
+      return;
+    }
+
+    const expired = win.resetsAt != null && win.resetsAt <= now;
+    const displayPct = expired ? 0 : win.pct;
+    row.pct.textContent = formatPct(displayPct);
+    const sev = severityClass(displayPct);
+    row.pct.className = sev ? "gtu-pct " + sev : "gtu-pct";
+
+    const cd = formatCountdown(win.resetsAt, now);
+    if (cd) {
+      row.sep.style.display = "";
+      row.rst.style.display = "";
+      row.rst.textContent = cd;
+    } else {
+      row.sep.style.display = "none";
+      row.rst.style.display = "none";
+    }
+  }
+
+  function buildTooltip(now) {
+    const lines = ["Gemini Usage Limits"];
+    if (state.short) {
+      const cd = formatCountdown(state.short.resetsAt, now);
+      const clk = formatClock(state.short.resetsAt, now);
+      lines.push(
+        `5h window: ${formatPct(state.short.pct)} used` +
+          (cd ? ` (resets in ${cd}${clk ? ", " + clk : ""})` : "")
+      );
+    } else {
+      lines.push("5h window: loading...");
+    }
+    if (state.weekly) {
+      const cd = formatCountdown(state.weekly.resetsAt, now);
+      const clk = formatClock(state.weekly.resetsAt, now);
+      lines.push(
+        `Weekly limit: ${formatPct(state.weekly.pct)} used` +
+          (cd ? ` (resets in ${cd}${clk ? ", " + clk : ""})` : "")
+      );
+    } else {
+      lines.push("Weekly limit: loading...");
+    }
+    if (state.updatedAt) {
+      const agoSec = Math.max(0, Math.round((now - state.updatedAt) / 1000));
+      const agoTxt = agoSec < 60 ? agoSec + "s ago" : Math.round(agoSec / 60) + "m ago";
+      lines.push("Updated " + agoTxt + " \u00b7 Click to open Usage limits \u00b7 Shift+Click to refresh");
+    } else {
+      lines.push("Click to open Usage limits \u00b7 Shift+Click to refresh");
+    }
+    return lines.join("\n");
+  }
+
+  function updateLoadingVisual() {
+    if (!widgetEl) return;
+    widgetEl.classList.toggle("gtu-loading", state.loading && !state.updatedAt);
+  }
+
+  function positionFixedWidget(cogBtn) {
+    if (!widgetEl || !cogBtn || !isVisible(cogBtn)) {
+      if (widgetEl) widgetEl.style.display = "none";
+      return;
+    }
+    const r = cogBtn.getBoundingClientRect();
+    // Hide when sidebar is collapsed to a narrow icon rail
+    if (r.left < 115) {
+      widgetEl.style.display = "none";
+      return;
+    }
+    widgetEl.style.display = "inline-flex";
+    const w = widgetEl.getBoundingClientRect().width || 80;
+    const left = Math.max(8, Math.round(r.left - w - 6));
+    const top = Math.round(r.top + r.height / 2);
+    widgetEl.style.left = left + "px";
+    widgetEl.style.top = top + "px";
+  }
+
+  function mountWidget() {
+    const cogBtn = findSettingsCog();
+    if (!cogBtn) {
+      if (widgetEl && mountMode === "fixed") widgetEl.style.display = "none";
+      return;
+    }
+
+    const el = ensureWidgetElement();
+    const cogRect = cogBtn.getBoundingClientRect();
+
+    // Sidebar collapsed to icon rail? Hide cleanly
+    if (cogRect.left < 115) {
+      el.style.display = "none";
+      return;
+    }
+
+    const placement = findFooterRowAndSlot(cogBtn);
+    if (placement) {
+      const { footerRow, cogSlot } = placement;
+      el.classList.remove("gtu-fixed");
+      el.style.left = "";
+      el.style.top = "";
+      el.style.display = "inline-flex";
+
+      if (el.parentElement !== footerRow || el.nextElementSibling !== cogSlot) {
+        footerRow.insertBefore(el, cogSlot);
+      }
+      mountMode = "inline";
+
+      // Verify inline placement sits snugly left of the cog without overflow
+      const elRect = el.getBoundingClientRect();
+      const slotRect = cogSlot.getBoundingClientRect();
+      const gap = slotRect.left - elRect.right;
+      if (gap > 18) {
+        // cogSlot likely has margin-left: auto splitting free space; pull it right next to widget
+        cogSlot.style.marginLeft = "0px";
+      }
+
+      // If inline causes overflow/clipping, fall back to fixed positioning anchored to cog
+      if (footerRow.scrollWidth > footerRow.clientWidth + 6 || elRect.width < 30) {
+        el.classList.add("gtu-fixed");
+        document.body.appendChild(el);
+        mountMode = "fixed";
+        positionFixedWidget(cogBtn);
+      }
+    } else {
+      el.classList.add("gtu-fixed");
+      if (el.parentElement !== document.body) document.body.appendChild(el);
+      mountMode = "fixed";
+      positionFixedWidget(cogBtn);
+    }
+
+    if (trackedCog !== cogBtn) {
+      trackedCog = cogBtn;
+      if (cogResizeObserver) cogResizeObserver.disconnect();
+      if (typeof ResizeObserver === "function") {
+        cogResizeObserver = new ResizeObserver(() => {
+          if (mountMode === "fixed" && trackedCog) positionFixedWidget(trackedCog);
+          else if (trackedCog) mountWidget();
+        });
+        cogResizeObserver.observe(cogBtn);
+        if (cogBtn.parentElement) cogResizeObserver.observe(cogBtn.parentElement);
+        const navRoot = cogBtn.closest('bard-sidenav, mat-sidenav, [role="navigation"]');
+        if (navRoot) cogResizeObserver.observe(navRoot);
+      }
+    }
+  }
+
+  function renderWidget() {
+    if (!document.body) return;
+    mountWidget();
+    if (!widgetEl) return;
+
+    const now = Date.now();
+    widgetEl.classList.toggle("gtu-dark", isDarkTheme());
+    updateRow(row5h, state.short, now);
+    updateRow(rowWk, state.weekly, now);
+    widgetEl.title = buildTooltip(now);
+
+    if (mountMode === "fixed" && trackedCog) {
+      positionFixedWidget(trackedCog);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle & observers
+  // ---------------------------------------------------------------------------
+  let moTimer = null;
+  let lastAuthIndex = authIndex();
+
+  function onDomChange() {
+    if (moTimer) return;
+    moTimer = setTimeout(() => {
+      moTimer = null;
+      const curAuth = authIndex();
+      if (curAuth !== lastAuthIndex) {
+        lastAuthIndex = curAuth;
+        state.short = null;
+        state.weekly = null;
+        state.updatedAt = 0;
+        loadCache();
+        refreshQuota();
+      }
+      renderWidget();
+    }, 300);
+  }
+
+  function waitForTokenAndFetch(attempt) {
+    if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+      // If passive sniff already got a fresh reading in the last 10s, skip duplicate call
+      if (Date.now() - state.updatedAt > 10000) {
+        refreshQuota();
+      }
+      return;
+    }
+    if (attempt < 25) {
+      setTimeout(() => waitForTokenAndFetch(attempt + 1), 600);
+    }
+  }
+
+  function start() {
+    loadCache();
+    renderWidget();
+    waitForTokenAndFetch(0);
+
+    const mo = new MutationObserver((muts) => {
+      if (widgetEl && muts.every((m) => m.target === widgetEl || widgetEl.contains(m.target))) {
+        return;
+      }
+      onDomChange();
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+
+    window.addEventListener("resize", () => renderWidget(), { passive: true });
+    document.addEventListener("transitionend", onDomChange, { passive: true });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        renderWidget();
+        if (Date.now() - state.updatedAt > STALE_ON_VISIBLE_MS) {
+          refreshQuota();
+        }
+      }
+    });
+
+    // Periodic quota poll while tab is visible
+    setInterval(() => {
+      if (document.visibilityState === "visible") {
+        refreshQuota();
+      }
+    }, POLL_INTERVAL_MS);
+
+    // Local countdown tick; auto-refresh if a window just crossed its reset time
+    setInterval(() => {
+      const now = Date.now();
+      const shortExpired = state.short && state.short.resetsAt && state.short.resetsAt <= now && state.short.pct > 0;
+      const wkExpired = state.weekly && state.weekly.resetsAt && state.weekly.resetsAt <= now && state.weekly.pct > 0;
+      renderWidget();
+      if (shortExpired || wkExpired) {
+        refreshQuota();
+      }
+    }, TICK_INTERVAL_MS);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();
