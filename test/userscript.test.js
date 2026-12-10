@@ -288,7 +288,7 @@ setImmediate(() => {
     console.log("Tooltip:\n" + widget.title);
 
     const dShort = new Date(shortResetIso);
-    const expectedClock = (dShort.getHours() % 12 || 12) + ":" + String(dShort.getMinutes()).padStart(2, "0") + (dShort.getHours() >= 12 ? "p" : "a");
+    const expectedClock = (dShort.getHours() % 12 || 12) + ":" + String(dShort.getMinutes()).padStart(2, "0") + (dShort.getHours() >= 12 ? "pm" : "am");
 
     const timeStack = widget.children[0].children[3];
     assert.equal(timeStack.className, "gtu-time-stack", "5h time + countdown should be stacked vertically");

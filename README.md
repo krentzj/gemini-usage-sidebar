@@ -3,7 +3,7 @@
 A minimal Tampermonkey userscript for `gemini.google.com` that shows your **5-hour window** and **weekly** usage percentage and time until reset in tiny point-form text right next to the settings cog on the left sidebar:
 
 ```text
-•5h 77% 3:32p
+•5h 77% 3:32pm
         2h22m
 •Wk 10% 4d6h
 ```

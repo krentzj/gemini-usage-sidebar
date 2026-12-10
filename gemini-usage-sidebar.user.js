@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.2.2
+// @version      1.2.3
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -329,7 +329,7 @@
     const d = new Date(resetsAt);
     let h = d.getHours();
     const m = String(d.getMinutes()).padStart(2, "0");
-    const suffix = h >= 12 ? "p" : "a";
+    const suffix = h >= 12 ? "pm" : "am";
     h = h % 12 || 12;
     return h + ":" + m + suffix;
   }
@@ -658,8 +658,8 @@
         line-height: 1.12;
       }
       #${WIDGET_ID} .gtu-cd {
-        font-size: 8.5px;
-        opacity: 0.78;
+        font-size: inherit;
+        opacity: 0.85;
       }
       #${WIDGET_ID} .gtu-bullet {
         opacity: 0.65;
