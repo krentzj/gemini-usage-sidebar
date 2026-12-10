@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Sidebar Usage Limits
 // @namespace    https://github.com/krentzj/gemini-usage-sidebar
-// @version      1.0.0
+// @version      1.0.1
 // @description  Shows Gemini 5-hour and weekly usage % and reset countdowns in tiny point form next to the sidebar settings cog.
 // @author       Jeremy Krentz
 // @homepageURL  https://github.com/krentzj/gemini-usage-sidebar
@@ -451,7 +451,7 @@
       #${WIDGET_ID}.gtu-fixed {
         position: fixed;
         margin: 0;
-        z-index: 95;
+        z-index: 990;
         transform: translateY(-50%);
       }
       #${WIDGET_ID} .gtu-line {
@@ -780,6 +780,22 @@
     }
 
     const el = ensureWidgetElement();
+
+    if (trackedCog !== cogBtn) {
+      trackedCog = cogBtn;
+      if (cogResizeObserver) cogResizeObserver.disconnect();
+      if (typeof ResizeObserver === "function") {
+        cogResizeObserver = new ResizeObserver(() => {
+          if (mountMode === "fixed" && trackedCog) positionFixedWidget(trackedCog);
+          else if (trackedCog) mountWidget();
+        });
+        cogResizeObserver.observe(cogBtn);
+        if (cogBtn.parentElement) cogResizeObserver.observe(cogBtn.parentElement);
+        const navRoot = cogBtn.closest('bard-sidenav, mat-sidenav, [role="navigation"]');
+        if (navRoot) cogResizeObserver.observe(navRoot);
+      }
+    }
+
     const cogRect = cogBtn.getBoundingClientRect();
 
     // Sidebar collapsed to icon rail? Hide cleanly
@@ -822,21 +838,6 @@
       if (el.parentElement !== document.body) document.body.appendChild(el);
       mountMode = "fixed";
       positionFixedWidget(cogBtn);
-    }
-
-    if (trackedCog !== cogBtn) {
-      trackedCog = cogBtn;
-      if (cogResizeObserver) cogResizeObserver.disconnect();
-      if (typeof ResizeObserver === "function") {
-        cogResizeObserver = new ResizeObserver(() => {
-          if (mountMode === "fixed" && trackedCog) positionFixedWidget(trackedCog);
-          else if (trackedCog) mountWidget();
-        });
-        cogResizeObserver.observe(cogBtn);
-        if (cogBtn.parentElement) cogResizeObserver.observe(cogBtn.parentElement);
-        const navRoot = cogBtn.closest('bard-sidenav, mat-sidenav, [role="navigation"]');
-        if (navRoot) cogResizeObserver.observe(navRoot);
-      }
     }
   }
 
